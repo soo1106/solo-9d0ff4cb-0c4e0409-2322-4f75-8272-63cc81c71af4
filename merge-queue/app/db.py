@@ -27,6 +27,11 @@ RUN_CONFLICT = "CONFLICT"
 RUN_FAILED = "FAILED"
 RUN_MERGED = "MERGED"
 
+# 复现包（Git bundle）状态
+BUNDLE_READY = "READY"        # 已生成，可下载
+BUNDLE_FAILED = "FAILED"      # 准备失败，下载接口说明原因
+BUNDLE_GONE = "GONE"          # 已被更新的失败尝试淘汰（410）
+
 _lock = threading.RLock()
 _conn: sqlite3.Connection | None = None
 
@@ -70,10 +75,27 @@ def init_db() -> None:
                 started_at   REAL NOT NULL,
                 finished_at  REAL
             );
+            CREATE TABLE IF NOT EXISTS bundles (
+                id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id       INTEGER NOT NULL UNIQUE REFERENCES runs(id),
+                item_id      INTEGER NOT NULL REFERENCES items(id),
+                commit_sha   TEXT NOT NULL,
+                file_path    TEXT,
+                file_size    INTEGER,
+                status       TEXT NOT NULL,
+                error        TEXT,
+                created_at   REAL NOT NULL
+            );
             CREATE INDEX IF NOT EXISTS idx_items_status ON items(status);
             CREATE INDEX IF NOT EXISTS idx_runs_item ON runs(item_id);
+            CREATE INDEX IF NOT EXISTS idx_bundles_status ON bundles(status);
             """
         )
+        # 幂等迁移：旧库的 runs 表补上 bundle 状态列
+        cols = {r["name"] for r in _conn.execute(
+            "PRAGMA table_info(runs)").fetchall()}
+        if "bundle_status" not in cols:
+            _conn.execute("ALTER TABLE runs ADD COLUMN bundle_status TEXT")
         _conn.commit()
 
 
@@ -200,3 +222,78 @@ def cancel_item(item_id: int) -> dict[str, Any] | None:
         return item
     update_item(item_id, status=CANCELLED, reason="人工取消")
     return get_item(item_id)
+
+
+# ---------------------------------------------------------------------
+# 离线复现包（Git bundle）
+# ---------------------------------------------------------------------
+
+def record_bundle(run_id: int, item_id: int, commit_sha: str,
+                  status: str, file_path: str | None,
+                  file_size: int | None, error: str | None) -> None:
+    """登记一次复现包准备结果（成功或失败），并同步 runs.bundle_status。"""
+    with transaction() as conn:
+        conn.execute(
+            "INSERT INTO bundles(run_id, item_id, commit_sha, file_path, "
+            "file_size, status, error, created_at) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+            (run_id, item_id, commit_sha, file_path, file_size,
+             status, error, now()),
+        )
+        conn.execute("UPDATE runs SET bundle_status=? WHERE id=?",
+                     (status, run_id))
+
+
+def get_bundle_by_run(run_id: int) -> dict[str, Any] | None:
+    with _lock:
+        assert _conn is not None
+        row = _conn.execute(
+            "SELECT * FROM bundles WHERE run_id=?", (run_id,)
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def list_recent_ready_bundles(limit: int) -> list[dict[str, Any]]:
+    """按时间倒序返回最近的可用复现包（用于保留 N 个的淘汰判断）。"""
+    with _lock:
+        assert _conn is not None
+        rows = _conn.execute(
+            "SELECT * FROM bundles WHERE status=? ORDER BY id DESC LIMIT ?",
+            (BUNDLE_READY, limit),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def list_bundles_for_eviction(keep: int) -> list[dict[str, Any]]:
+    """返回超出保留数量、应当淘汰的可用包（最旧的在前）。"""
+    with _lock:
+        assert _conn is not None
+        rows = _conn.execute(
+            "SELECT * FROM bundles WHERE status=? ORDER BY id DESC "
+            "LIMIT -1 OFFSET ?",
+            (BUNDLE_READY, keep),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def mark_bundle_gone(bundle_id: int) -> None:
+    """把被淘汰的包标记为 GONE（文件由 bundle 管理模块惰性删除）。"""
+    with transaction() as conn:
+        row = conn.execute(
+            "SELECT run_id FROM bundles WHERE id=?", (bundle_id,)
+        ).fetchone()
+        if row is None:
+            return
+        conn.execute("UPDATE bundles SET status=? WHERE id=?",
+                     (BUNDLE_GONE, bundle_id))
+        conn.execute("UPDATE runs SET bundle_status=? WHERE id=?",
+                     (BUNDLE_GONE, row["run_id"]))
+
+
+def list_all_bundles(limit: int = 100) -> list[dict[str, Any]]:
+    with _lock:
+        assert _conn is not None
+        rows = _conn.execute(
+            "SELECT * FROM bundles ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
+        return [dict(r) for r in rows]

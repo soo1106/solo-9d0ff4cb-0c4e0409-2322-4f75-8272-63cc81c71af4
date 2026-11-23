@@ -17,7 +17,7 @@ import logging
 import threading
 import time
 
-from . import db, git_tools
+from . import bundles, db, git_tools
 from .config import settings
 from .runner import run_tests
 
@@ -102,9 +102,16 @@ class Worker:
 
             test = run_tests(worktree)
             if not test.passed:
-                self._finish_negative(item_id, run_id, db.RUN_FAILED,
-                                      test.output, worktree, base,
-                                      result_sha=outcome.result_sha)
+                # 复现包必须在 worktree 清理前、且确认基底未变（终态 FAILED）
+                # 后才生成；先判主干是否已推进，避免给作废尝试留包
+                current = git_tools.main_head()
+                if current != base:
+                    self._obsolete(item_id, run_id, base, current,
+                                   outcome.result_sha, test.output,
+                                   reason="测试期间主干被推进（原测试失败结论作废）")
+                    return
+                self._finish_failed(item_id, run_id, test.output, worktree,
+                                    base, outcome.result_sha)
                 return
 
             # 测试通过：CAS 推进主干
@@ -130,6 +137,23 @@ class Worker:
             git_tools.remove_worktree(worktree)
 
     # ------------------------------------------------------------------
+    def _finish_failed(self, item_id: int, run_id: int, detail: str,
+                       worktree: str, base: str, result_sha: str) -> None:
+        """测试失败终态：落库结论，并在 worktree 清理前准备离线复现包。
+
+        复现包准备失败只做登记，不影响 FAILED 结论与队列继续处理。
+        """
+        db.finish_run(run_id, db.RUN_FAILED, detail, detail, result_sha)
+        db.update_item(item_id, status=db.FAILED, base_sha=base,
+                       result_sha=result_sha, reason=detail)
+        log.info("item=%s 终态 FAILED，准备离线复现包 run=%s",
+                 item_id, run_id)
+        try:
+            bundles.prepare_for_failed_run(
+                run_id, item_id, worktree, result_sha)
+        except Exception:  # 双保险：bundle 任何异常都不得影响队列
+            log.exception("item=%s 复现包流程异常，队列结论不受影响", item_id)
+
     def _finish_negative(self, item_id: int, run_id: int, run_status: str,
                          detail: str | None, worktree: str, base: str,
                          result_sha: str | None = None) -> None:

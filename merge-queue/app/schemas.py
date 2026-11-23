@@ -43,6 +43,11 @@ class RunOut(BaseModel):
     status: Literal["RUNNING", "OBSOLETE", "CONFLICT", "FAILED", "MERGED"]
     reason: str | None
     test_output: str | None
+    bundle_status: Literal["READY", "FAILED", "GONE"] | None = Field(
+        None,
+        description="离线复现包状态：READY=可下载；FAILED=准备失败（下载接口说明"
+                    "原因）；GONE=已被新失败尝试淘汰（下载返回 410）；null=该尝试"
+                    "不产生复现包（仅测试失败的终态尝试生成）")
     started_at: float
     finished_at: float | None
 

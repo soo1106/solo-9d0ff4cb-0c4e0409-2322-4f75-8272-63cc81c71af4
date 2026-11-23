@@ -9,6 +9,9 @@ services:
       MQ_DATA_DIR: /data
       MQ_WORKER_INTERVAL: "1.0"
       MQ_TEST_TIMEOUT: "120"
+      # 失败尝试的离线复现包（Git bundle）：开关 + 仅保留最近 3 次失败尝试
+      MQ_BUNDLES_ENABLED: "true"
+      MQ_BUNDLE_KEEP: "3"
     volumes:
       - mq-data:/data
     healthcheck:
